@@ -20,8 +20,9 @@
   :ensure t                          ;; install via straight/ELPA if not present
   :defer t
   :init
-  ;; Start automatically for Python
-  (add-hook 'python-mode-hook #'lsp-deferred)
+  ;; Auto-start is hooked in init.el via `my/lsp-deferred-unless-remote'
+  ;; (local buffers only).  Do NOT add a raw `lsp-deferred' hook here: it
+  ;; bypasses that guard and starts LSP probing on every remote buffer.
   ;; Disable pylsp so lsp-mode chooses pyright
   (setq lsp-disabled-clients '(pylsp))
   :custom
@@ -60,10 +61,8 @@
 (add-hook 'python-mode-hook    #'my/python-common-setup)
 (add-hook 'python-ts-mode-hook #'my/python-common-setup)
 
-;;;; 3.  LSP auto-start for new modes  ---------------------------------------
-(with-eval-after-load 'lsp-mode
-  (dolist (hook '(c-ts-mode-hook c++-ts-mode-hook python-ts-mode-hook))
-    (add-hook hook #'lsp-deferred)))
+;;;; 3.  LSP auto-start for the *-ts-modes lives in init.el (lsp-mode :hook,
+;;;;     `my/lsp-deferred-unless-remote'); remote buffers: explicit M-x lsp.
 
 
 (provide 'python-config-lsp-pyright)

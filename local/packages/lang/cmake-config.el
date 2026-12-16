@@ -20,15 +20,18 @@
 
 ;;; Code:
 
-;; 1) Prefer the Tree-sitter major mode whenever `cmake-mode` would be chosen.
-;;    This keeps your file associations intact but upgrades the actual major mode.
-(add-to-list 'major-mode-remap-alist '(cmake-mode . cmake-ts-mode))
-
-;; 2) Associate common CMake file names with `cmake-ts-mode`.
-;;    - CMake’s top-level/build files:
-(add-to-list 'auto-mode-alist '("CMakeLists\\.txt\\'" . cmake-ts-mode))
-;;    - Module/helper files:
-(add-to-list 'auto-mode-alist '("\\.cmake\\'" . cmake-ts-mode))
+;; 1) File associations and the cmake-mode -> cmake-ts-mode upgrade are NOT
+;;    hard-wired here any more.  Forcing `cmake-ts-mode' (auto-mode-alist /
+;;    major-mode-remap-alist) while the grammar is not installed makes Emacs
+;;    print a huge "Cannot activate tree-sitter ... grammar for cmake is
+;;    unavailable" warning, once when cmake-ts-mode.el loads and once more
+;;    when the mode runs.  Instead:
+;;    - the `cmake-mode' package associates CMakeLists.txt / *.cmake with
+;;      `cmake-mode';
+;;    - treesit-auto (see treesit-compat.el; `cmake' is in
+;;      `treesit-auto-langs') remaps that to `cmake-ts-mode' when the grammar
+;;      is available, and otherwise offers to install it and falls back to
+;;      plain `cmake-mode'.
 
 (add-hook 'cmake-ts-mode-hook
           (lambda ()

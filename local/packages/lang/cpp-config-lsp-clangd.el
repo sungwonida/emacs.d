@@ -50,6 +50,33 @@
   ;; Handle compile_commands.json in parent dirs (cmake‑out/build/...)
   (setq lsp-clients-clangd-cache-dir (expand-file-name "~/.cache/clangd")))
 
+;; Remote (TRAMP) clangd.  `lsp-auto-register-remote-clients' is nil (see
+;; python-config-lsp-pyright.el), so lsp-mode does not create a "clangd-tramp"
+;; client by itself and M-x lsp in a remote C/C++ buffer finds no server.
+;; Mirror lsp-clangd.el's local client, but run the REMOTE host's own `clangd'
+;; from its PATH -- same pattern as `pyright-tramp'.  (Only plain function
+;; calls here: this file is loaded before lsp-mode, so `setf' on lsp--client
+;; accessors would be mis-expanded.)
+;; The remote command line must stay SHORT: TRAMP's direct async process (see
+;; "Remote LSP" in init.el) refuses commands longer than the remote PIPE_BUF,
+;; which is only 512 bytes on a macOS host and has to hold "cd <project
+;; root>", the PATH/env prefix TRAMP adds and the server command itself.  With the full `lsp-clients-clangd-args' the
+;; start fails with "Command too long", hence this reduced set.
+(defvar my/clangd-remote-args
+  '("--header-insertion=never" "--background-index" "--clang-tidy")
+  "clangd flags used for remote (TRAMP) buffers; keep the total short.")
+(with-eval-after-load 'lsp-clangd
+  (lsp-register-client
+   (make-lsp-client
+    :new-connection (lsp-tramp-connection
+                     (lambda () (cons "clangd" my/clangd-remote-args)))
+    :activation-fn (lsp-activate-on "c" "cpp" "objective-c" "cuda")
+    :remote? t
+    :priority -1
+    :server-id 'clangd-tramp
+    :library-folders-fn (lambda (_workspace)
+                          lsp-clients-clangd-library-directories))))
+
 ;; ---------------------------------------------------------------------------
 ;; UI / completion helpers ----------------------------------------------------
 ;; ---------------------------------------------------------------------------
@@ -180,7 +207,8 @@
 (defun clangd-reload-compile-db ()
   "Restart the clangd LSP workspace so it rereads the current project's compile_commands.json."
   (interactive)
-  (if-let ((workspace (lsp-find-workspace 'clangd (buffer-file-name))))
+  (if-let ((workspace (or (lsp-find-workspace 'clangd (buffer-file-name))
+                          (lsp-find-workspace 'clangd-tramp (buffer-file-name)))))
       (progn
         (lsp-workspace-restart workspace)
         (message "clangd workspace restarted – compile_commands.json reloaded."))

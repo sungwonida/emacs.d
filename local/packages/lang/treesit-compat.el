@@ -10,7 +10,17 @@
       (use-package treesit-auto
         :straight (:host github :repo "renzmann/treesit-auto")
         :demand t
-        :custom (treesit-auto-install 'prompt)   ; 'always | 'prompt | nil
+        :custom
+        (treesit-auto-install 'prompt)   ; 'always | 'prompt | nil
+        ;; Limit to the grammars actually used.  With the default (all ~60
+        ;; recipes) treesit-auto re-probes EVERY grammar twice on EVERY
+        ;; find-file (`treesit-auto--set-major-remap' advises set-auto-mode-0),
+        ;; and each missing grammar costs a ~20 ms failed dlopen: measured
+        ;; 2026-11-11, 1.6-3 s per file open (local and remote alike) vs 0.1 s
+        ;; with this list.  To get the install prompt for a new language, add
+        ;; its symbol here (names: `treesit-auto-recipe-list').
+        (treesit-auto-langs '(bash c cpp css html javascript json lua python
+                              toml yaml cmake))
         :config (global-treesit-auto-mode))
 
       ;; 2. Tell Emacs to prefer *-ts-mode over the legacy regex modes
@@ -23,7 +33,7 @@
               (js-mode         . js-ts-mode)
               (typescript-mode . typescript-ts-mode)
               (sh-mode         . bash-ts-mode)
-              (cmake-mode      . cmake-ts-mode)
+              ;; cmake: left to treesit-auto (only when the grammar exists)
               (lua-mode        . lua-ts-mode)))
 
       ;; 3. Where grammars aren’t bundled with Emacs, tell treesit-auto

@@ -38,6 +38,15 @@
 ;;      업스트림 버그는 아니며(0.35~0.49에 관련 이슈·수정 없음) 실제 터미널도
 ;;      같은 상황에선 같은 증상 — 표준 처방이 `reset'인 영역의 UX 개선.
 ;;
+;;   6. (6차) 붙여넣기 NFD→NFC 정규화: macOS 파일명은 NFD(자모 분해)라서
+;;      Finder에서 복사한 한글을 셸에 붙여넣으면 zsh가 표시폭을 코드포인트별
+;;      wcwidth 합(초성2+중성1+종성1)으로 39칸으로 세는데, libghostty-vt는
+;;      L+V+T를 한 grapheme으로 묶어 35칸만 전진한다.  zsh가 붙여넣기
+;;      하이라이트를 다시 그릴 때 실제 커서 37열에서 CUB 39를 내보내고,
+;;      이게 왼쪽 여백에서 잘려 0열부터 덧그려져 프롬프트의 '❯ '를 덮는다.
+;;      첫 그리기의 35~36열은 지워지지 않아 쓰레기 두 글자로 남는다.
+;;      → 붙여넣기 페이로드를 pty로 보내기 전에 NFC로 정규화.
+;;
 ;; Requirements
 ;; ------------
 ;; - ghostel (straight).  모든 블록이 with-eval-after-load 가드라 ghostel이
@@ -151,25 +160,73 @@
 ;;;    돌려준다(실측: vscroll=3이면 15px 줄이 12px로 측정). 이 advice는
 ;;;    anchor 직전에 돌아 직전 redraw의 vscroll이 남아 있으므로 측정 전에
 ;;;    0으로 리셋한다(anchor가 어차피 바로 다시 계산).
+;;;  * 넘치는 줄의 런을 '합동'으로 줄이지 않는다(2026-11-16 개정). 예전에는
+;;;    한 줄의 모든 런을 함께 ×0.85 하고 그 결과를 글리프별 전역 캐시에
+;;;    남겼다 — 한 글리프 때문에 넘친 줄의 무고한 이웃까지 줄어들고, 그 값이
+;;;    다른 줄에 선적용되어 새 글리프와 만날 때마다 한 단계씩 더 내려갔다
+;;;    (래칫: 0.8235→0.70→0.595→0.506→0.5). NFD 한글 파일명(`ls' 출력)이
+;;;    음절마다 다른 크기로 작아지던 원인. 줄 높이는 글리프들의 (최대 ascent
+;;;    + 최대 descent)라서 "줄이 맞는다 = 각 런이 혼자서 맞는다"이므로, 런을
+;;;    모두 숨기고 하나씩만 보이게 해 줄을 키운 런만 줄인다
+;;;    (`my/ghostel--clamp-line-runs'). 런을 다 숨겨도 넘치는 줄(스펙 없는
+;;;    글자가 높이를 지배)과 하한까지 줄여도 혼자 넘치는 런은 건드리지
+;;;    않는다 — 예전에는 이런 줄의 런이 하한까지 내려가 캐시를 오염시켰다.
+;;;    그런 줄은 `my/ghostel--clamp-unfixable'에 기억해 재판정을 건너뛴다.
+;;;  * 숨길 때 가로 폭은 유지한다(`my/ghostel--hide-run'). 폭 없이 숨기면
+;;;    창 오른쪽 밖으로 잘려 있던 글자가 당겨져 들어와 판정이 틀어진다.
 ;;; 검증(전부 별도 -Q GUI 프로세스 + 실제 0.34 모듈, 합성 스피너 드라이버):
 ;;; stock은 vscroll 펄럭임 재현 → 클램프 후 완전 고정(504샘플 비트 동일),
 ;;; 전 줄 14px. 레이아웃 매트릭스(col-0/단독/들여쓰기/한 줄 2글리프/한글
 ;;; 인접) 전부 통과, 캐시 오염 없음. 위 preedit·Ink advice와 동시 적용 검증.
 ;;; 비용 평균 0.33ms/redraw(글리프 빽빽한 스크롤백은 2~3ms — 33ms 주기 대비
 ;;; 체감 없음).
+;;; 2026-11-16 개정 재검증(docs/ghostel-nfd-hangul/, 같은 방식): 스피너
+;;; 드라이버에서 stock은 vscroll 5↔6 펄럭임 재현 → 개정 전·후 모두 고정(전 줄
+;;; 14px); 레이아웃 매트릭스는 개정 전과 줄 높이·스케일·캐시가 완전히 동일;
+;;; NFD 한글 + ⏺/⎿ 혼합 줄에서 개정 전은 한글이 0.595~0.70(AppleGothic이면
+;;; 0.63~0.875)으로 갈리고 개정 후는 균일(0.70 / 0.875). 측정 도중 error/quit을
+;;; 주입해도 숨겨진 채 남는 런 없음. gpt-6.1-sol/terra, opus 5.5 교차검증 반영.
+;;; 알려진 한계(개정 전부터): 캐시 키가 글리프 문자열뿐이라 같은 글리프가 다른
+;;; face·칸 수에서 더 작게 판정되면 그 값이 공유된다; 런이 빽빽한 화면(마지막
+;;; 250줄에 런 ~2000개 이상)은 redraw당 33ms를 넘는다.
 ;;; 주의: 내부 심볼 의존 — ghostel--anchor-window(advice 대상; 없으면 lwarn),
 ;;; 렌더러 display prop 모양 ((min-width (N)) (height S))(바뀌면 조용히 no-op
 ;;; → 출렁임 재발, 아래 break-glass 활성화). 폰트/배율 변경 후엔
 ;;; M-x my/ghostel-clamp-reset-cache.
 
+(defconst my/ghostel--glyph-min-scale 0.5
+  "글리프 축소 하한.  이 값 밑으로는 절대 줄이지 않는다.
+
+없으면 폭주한다: 캐시는 단조 감소인데 렌더러가 프롭을 다시 쓰지 않는 줄에서는
+클램프가 *자기 출력*을 다음 회차의 \"원본 스케일\"로 다시 읽어, 줄 높이가 런
+축소로 절대 안 잡히는 줄(높이를 지배하는 글자에 display 스펙이 없는 경우)에서는
+매 redraw마다 ×0.85가 무한 반복된다.  실측(2026-09-06): 캐시 743개 중 570개가
+1.5e-323(=0)까지 내려가 U+F8FF(애플 로고)가 화면에서 아예 사라져 있었고,
+한글 음절은 0.8235→0.7→0.595→0.5057→…로 내려가는 중이었다(스크린샷의
+\"작고 띄엄띄엄한 한글\").  0.5는 셀 안에서 아직 읽히는 최소치.")
+
+(defconst my/ghostel--glyph-broken-scale 0.05
+  "이 값 밑의 스케일은 렌더러가 낸 값이 아니라 옛 폭주의 잔재로 간주해 되살린다.
+렌더러 정상 출력은 0.4~0.9 범위였다(실측) — 0.05 밑은 1e-300대의 붕괴값뿐이라
+정상값을 잘못 올릴 위험이 없다.  `my/ghostel--glyph-min-scale'(축소 하한)과
+역할이 다르다: 이쪽은 *복구* 임계값이다.")
+
 (defvar my/ghostel--glyph-safe-scale (make-hash-table :test 'equal)
-  "(글리프문자열 . 렌더러원본스케일) → 도출된 가장 작은 안전 스케일(수).
-\"이 스케일로 맞음\"(t) 판정은 절대 넣지 않는다 — 캐시 오염 교훈.")
+  "글리프문자열 → 도출된 가장 작은 안전 스케일(수).
+
+키에 렌더러 원본 스케일을 넣지 않는다: 그 값이 클램프 자신의 이전 출력일 수
+있어(위 참조) 키 공간이 폭발하고 폭주가 감춰진다.  \"이 스케일로 맞음\"(t)
+판정은 여전히 절대 넣지 않는다 — 캐시 오염 교훈.")
 
 (defun my/ghostel-clamp-reset-cache ()
-  "글리프 스케일 캐시 초기화 (폰트/배율 변경 후 호출)."
+  "글리프 스케일 캐시 초기화 (폰트/배율 변경 후 호출).
+이후에 그려지는 줄에만 효과가 있다 — 이미 그려진 줄의 줄어든 스케일은 버퍼의
+텍스트 속성에 남아 있고 클램프는 스케일을 올리지 않는다(터미널 버퍼를 새로
+열거나 Emacs를 재시작해야 깨끗해진다)."
   (interactive)
-  (clrhash my/ghostel--glyph-safe-scale))
+  (clrhash my/ghostel--glyph-safe-scale)
+  (when (boundp 'my/ghostel--clamp-unfixable)
+    (clrhash my/ghostel--clamp-unfixable)))
 
 (defsubst my/ghostel--glyph-run-scale (disp)
   "DISP가 ghostel 렌더러의 글리프 보정 spec이면 그 height 스케일을 반환.
@@ -182,17 +239,115 @@ adjustGlyph). (space :width 0)(claim된 칸)이나 다른 display는 건드리�
          (and (consp spec) (numberp (cadr spec)) (cadr spec)))))
 
 (defsubst my/ghostel--set-run-scale (start end disp new-scale)
-  "START..END 런의 display DISP에서 height만 NEW-SCALE로 바꾼 사본을 적용."
-  (let ((new (copy-tree disp)))
-    (setcar (cdr (assq 'height new)) new-scale)
+  "START..END 런의 display DISP에서 height만 NEW-SCALE로 바꾼 사본을 적용.
+NEW-SCALE은 `my/ghostel--glyph-min-scale' 밑으로 내려가지 않는다.
+실제로 적용된 스케일을 반환한다(하한에 걸렸는지 호출부가 알 수 있게)."
+  (let ((new (copy-tree disp))
+        (scale (max new-scale my/ghostel--glyph-min-scale)))
+    (setcar (cdr (assq 'height new)) scale)
     (put-text-property start end 'display new)
-    new))
+    scale))
+
+(defvar my/ghostel--clamp-joint-fallbacks 0
+  "런별 단독 판정 후에도 줄이 넘쳐 합동 축소로 넘어간 횟수(진단용).
+정상이면 0이다.  0이 아니면 \"줄 높이 = 런별 높이의 최댓값\" 가정이 깨진
+배치가 있다는 뜻 — 그 줄은 예전 방식(합동 축소, 캐시 기록 없음)으로 처리됐다.")
+
+(defvar my/ghostel--clamp-unfixable (make-hash-table :test 'eq :weakness 'key)
+  "런을 줄여도 줄 높이가 안 잡힌다고 판정된 줄의 기억: display 객체 → (창 . 줄높이).
+키는 그 줄 한 런의 display 값(객체 동일성).  렌더러는 줄을 다시 쓸 때마다 새
+객체를 만들므로 줄 내용이 바뀌면 자동으로 무효가 되고, 약한 키라 옛 객체와
+함께 사라진다.  이게 없으면 그런 줄(예: 하한까지 줄여도 넘치는 폴백 폰트,
+스펙 없는 키 큰 글자)을 매 redraw·매 키 입력마다 런별로 다시 판정한다.")
+
+(defsubst my/ghostel--line-px (win bol eol limit)
+  "WIN에서 BOL..EOL 줄(개행 포함) 전체의 픽셀 높이."
+  (cdr (window-text-pixel-size win bol (min limit (1+ eol)))))
+
+(defsubst my/ghostel--hide-run (start end disp)
+  "START..END 런을 측정에서 빼되 가로 폭은 유지한다.
+런의 display DISP를 같은 칸 수의 빈칸 `(space :width N)'으로 바꾼다(N은
+DISP의 min-width).  폭 없이 숨기면 뒤 글자들이 왼쪽으로 당겨져, 창 오른쪽
+밖으로 잘려 있던 글자가 측정에 들어온다(잘린 글자는 줄 높이에 안 잡힌다).
+빈칸 높이는 1px로 고정해(`:height (1)') 그 자리의 face(overline·box 등)가
+무엇이든 줄을 키우지 않게 한다.  런마다 새 리스트를 만든다 — 이웃 런과
+`eq'인 값을 쓰면 하나의 빈칸으로 합쳐져 폭이 줄어든다."
+  (put-text-property
+   start end 'display
+   (list 'space
+         :width (let ((n (car-safe (cadr (assq 'min-width disp)))))
+                  (if (numberp n) n 0))
+         :height (list 1))))
+
+(defun my/ghostel--clamp-line-runs (win bol eol limit h runs)
+  "넘치는 줄의 RUNS를 런별 단독 판정으로 줄인다.
+RUNS는 ((START END KEY) ...).  줄 높이는 그 줄 글리프들의 (최대 ascent +
+최대 descent)라서, 줄이 H 안에 드는 것은 각 런이 *혼자서* 드는 것과 같다.
+그래서 런을 모두 숨긴 뒤(`my/ghostel--hide-run', 폭은 유지) 하나씩만 보이게
+해 그 런이 줄을 키우는지 실측한다.
+줄을 키운 런만 줄어들고, 같은 줄의 무고한 런은 건드리지 않는다.
+
+반환값은 (OK . SHRUNK).  SHRUNK는 축소된 런의 ((KEY . 새스케일) ...)로
+호출부가 캐시에 기록한다.  OK는 모든 런이 혼자서는 H 안에 들게 됐다는 뜻.
+런을 다 숨겨도 줄이 넘치면(높이를 display 스펙 없는 글자가 지배) 아무것도
+바꾸지 않고, 하한까지 줄여도 혼자 넘치는 런은 원래 스케일로 되돌린다 —
+두 경우 모두 OK는 nil이다(런을 더 줄여 봐야 줄 높이가 안 잡힌다)."
+  (let* ((inhibit-quit t)               ; 숨긴 채로 C-g에 끊기면 안 된다(짧고 유한)
+         (n (length runs))
+         (orig (make-vector n nil))     ; 들어올 때의 display 값
+         (result (make-vector n nil))   ; 나갈 때 복원할 display 값
+         (shrunk nil)
+         (ok nil)
+         (i 0))
+    (dolist (r runs)
+      (let ((disp (get-text-property (nth 0 r) 'display)))
+        (aset orig i disp)
+        (aset result i disp))
+      (setq i (1+ i)))
+    ;; 어떤 경로로 빠져나가도 런이 숨겨진 채 남으면 안 된다.
+    (unwind-protect
+        (progn
+          (setq i 0)
+          (dolist (r runs)
+            (my/ghostel--hide-run (nth 0 r) (nth 1 r) (aref orig i))
+            (setq i (1+ i)))
+          (when (<= (my/ghostel--line-px win bol eol limit) h)
+            (setq ok t i 0)
+            (dolist (r runs)
+              (let* ((s (nth 0 r)) (e (nth 1 r))
+                     (disp (aref orig i))
+                     (scale (my/ghostel--glyph-run-scale disp))
+                     (start-scale scale)
+                     (iter 0)
+                     (fits nil))
+                (put-text-property s e 'display disp)
+                (setq fits (<= (my/ghostel--line-px win bol eol limit) h))
+                (while (and (not fits) (< iter 8)
+                            (> scale my/ghostel--glyph-min-scale))
+                  (setq scale (my/ghostel--set-run-scale s e disp (* scale 0.85))
+                        iter (1+ iter)
+                        fits (<= (my/ghostel--line-px win bol eol limit) h)))
+                (if fits
+                    (progn
+                      (aset result i (get-text-property s 'display))
+                      (when (< scale start-scale)
+                        (push (cons (nth 2 r) scale) shrunk)))
+                  ;; 하한까지 줄여도 혼자 넘친다 — 줄여 봐야 줄 높이가 안
+                  ;; 잡히니 원래 스케일로 두고(result는 그대로) 캐시에도
+                  ;; 남기지 않는다.
+                  (setq ok nil))
+                (my/ghostel--hide-run s e disp))
+              (setq i (1+ i)))))
+      (setq i 0)
+      (dolist (r runs)
+        (put-text-property (nth 0 r) (nth 1 r) 'display (aref result i))
+        (setq i (1+ i))))
+    (cons ok shrunk)))
 
 (defun my/ghostel--clamp-glyph-scales (&optional window)
   "WINDOW 뷰포트의 ghostel 글리프 display 스케일을 줄 단위 실측으로 클램프.
-글리프 런이 있는 각 줄의 전체 픽셀 높이가 기본 줄높이를 넘으면 그 줄의
-모든 런을 0.85배씩 '합동' 축소(한 줄에 tall 글리프가 여럿이어도 서로
-줄높이를 붙잡고 도는 일이 없음), 들어올 때까지 재측정한다(상한 8회)."
+글리프 런이 있는 각 줄의 전체 픽셀 높이가 기본 줄높이를 넘으면, 그 줄을
+키운 런만 골라(`my/ghostel--clamp-line-runs') 0.85배씩 줄인다."
   ;; redraw 경로(:before ghostel--anchor-window)에서 실행 —
   ;; 어떤 에러도 출력 처리/anchoring을 끊으면 안 됨.
   (ignore-errors
@@ -216,7 +371,7 @@ adjustGlyph). (space :width 0)(claim된 칸)이나 다른 display는 건드리�
                 (while (< (point) limit)
                   (let* ((bol (point))
                          (eol (line-end-position))
-                         (runs nil))    ; ((start end 원본키) ...)
+                         (runs nil))    ; ((start end 키) ...)
                     ;; 1) 이 줄의 글리프 런 수집 + 캐시된 안전 스케일 선적용
                     (let ((p bol))
                       (while (< p eol)
@@ -226,37 +381,65 @@ adjustGlyph). (space :width 0)(claim된 칸)이나 다른 display는 건드리�
                                                  eol)))
                                (scale (my/ghostel--glyph-run-scale disp)))
                           (when scale
-                            (let* ((key (cons (buffer-substring-no-properties p end)
-                                              scale))
+                            ;; 이전(하한 없던) 버전이 0까지 줄여놓은 잔재를 되살린다.
+                            ;; 렌더러는 뷰포트 끝부분만 프롭을 다시 쓰므로, 스크롤백
+                            ;; 으로 밀린 줄은 스스로 복구되지 않는다.
+                            (when (< scale my/ghostel--glyph-broken-scale)
+                              (my/ghostel--set-run-scale
+                               p end disp my/ghostel--glyph-min-scale)
+                              (setq disp (get-text-property p 'display)
+                                    scale my/ghostel--glyph-min-scale))
+                            (let* ((key (buffer-substring-no-properties p end))
                                    (hit (gethash key my/ghostel--glyph-safe-scale)))
                               (when (and (numberp hit) (< hit scale))
                                 (my/ghostel--set-run-scale p end disp hit))
                               (push (list p end key) runs)))
                           (setq p end))))
-                    ;; 2) 런이 있는 줄만: 줄 전체 실측 → 초과 시 합동 축소
-                    (when runs
-                      (let ((iter 0))
-                        (while (and (< iter 8)
-                                    (> (cdr (window-text-pixel-size
-                                             win bol (min limit (1+ eol))))
-                                       h))
-                          (dolist (r runs)
-                            (let ((disp (get-text-property (nth 0 r) 'display)))
-                              (when-let* ((cur (my/ghostel--glyph-run-scale disp)))
-                                (my/ghostel--set-run-scale
-                                 (nth 0 r) (nth 1 r) disp (* cur 0.85)))))
-                          (setq iter (1+ iter)))
-                        ;; 3) 축소가 일어난 경우에만 (글리프 . 원본스케일) →
-                        ;;    최소 안전 스케일을 기록. 단조 감소만 허용.
-                        (when (> iter 0)
-                          (dolist (r runs)
-                            (let* ((disp (get-text-property (nth 0 r) 'display))
-                                   (cur (my/ghostel--glyph-run-scale disp))
-                                   (key (nth 2 r))
-                                   (old (gethash key my/ghostel--glyph-safe-scale)))
-                              (when (and (numberp cur) (< cur (cdr key))
-                                         (or (not (numberp old)) (< cur old)))
-                                (puthash key cur my/ghostel--glyph-safe-scale)))))))
+                    ;; 2) 런이 있는 줄만: 줄 전체 실측 → 초과 시 런별 단독 판정
+                    (when (and runs
+                               (> (my/ghostel--line-px win bol eol limit) h))
+                      (let ((memo (gethash (get-text-property (nth 0 (car runs)) 'display)
+                                           my/ghostel--clamp-unfixable)))
+                        ;; 이미 "못 고치는 줄"로 판정했고 그 뒤로 안 바뀐 줄은 건너뛴다.
+                        (unless (and memo (eq (car memo) win) (eql (cdr memo) h))
+                          (let ((res (my/ghostel--clamp-line-runs
+                                      win bol eol limit h runs)))
+                            ;; 3) 글리프 → 최소 안전 스케일 기록(단조 감소만 허용).
+                            ;;    단독 판정으로 줄어든 런만 들어오므로 같은 줄의
+                            ;;    이웃 탓에 내려간 값은 섞이지 않는다.  키는 여전히
+                            ;;    글리프 문자열뿐이라, 같은 글리프가 다른 face
+                            ;;    (overline·box)나 다른 칸 수로 더 작게 판정되면 그
+                            ;;    값이 평범한 쪽에도 선적용된다(개정 전부터의 한계).
+                            (dolist (s (cdr res))
+                              (let ((old (gethash (car s) my/ghostel--glyph-safe-scale)))
+                                (when (or (not (numberp old)) (< (cdr s) old))
+                                  (puthash (car s) (cdr s) my/ghostel--glyph-safe-scale))))
+                            ;; 4) 각 런이 혼자서는 맞는데 합치면 넘친다 — 가정이 깨진
+                            ;;    배치.  줄 높이 균일(출렁임 방지)이 우선이므로 예전
+                            ;;    방식으로 합동 축소하되, 누구 탓인지 모르니 캐시에는
+                            ;;    남기지 않는다.
+                            (when (and (car res)
+                                       (> (my/ghostel--line-px win bol eol limit) h))
+                              (let ((iter 0) (progressed t))
+                                (setq my/ghostel--clamp-joint-fallbacks
+                                      (1+ my/ghostel--clamp-joint-fallbacks))
+                                (while (and (< iter 8) progressed
+                                            (> (my/ghostel--line-px win bol eol limit) h))
+                                  (setq progressed nil)
+                                  (dolist (r runs)
+                                    (let ((disp (get-text-property (nth 0 r) 'display)))
+                                      (when-let* ((cur (my/ghostel--glyph-run-scale disp)))
+                                        (when (> cur my/ghostel--glyph-min-scale)
+                                          (let ((applied (my/ghostel--set-run-scale
+                                                          (nth 0 r) (nth 1 r) disp (* cur 0.85))))
+                                            (when (< applied cur) (setq progressed t)))))))
+                                  (setq iter (1+ iter)))))
+                            ;; 5) 그래도 넘치면 이 줄은 런으로 못 고친다 — 기억해 두고
+                            ;;    줄이 다시 쓰일 때까지 재판정하지 않는다.
+                            (when (> (my/ghostel--line-px win bol eol limit) h)
+                              (puthash (get-text-property (nth 0 (car runs)) 'display)
+                                       (cons win h)
+                                       my/ghostel--clamp-unfixable))))))
                     (goto-char (min limit (1+ eol)))))))))))))
 
 (with-eval-after-load 'ghostel
@@ -710,6 +893,58 @@ pty로는 아무것도 보내지 않는다 — 파서에 들어갈 바이트만 
       (advice-add 'ghostel--filter :around #'my/ghostel--filter-suppress-alt)
     (lwarn 'my/ghostel :warning
            "ghostel--filter 없음(패키지 업데이트?) — alt-screen 억제 미설치")))
+
+;;; --- (6차) 붙여넣기 페이로드 NFD→NFC 정규화 ---------------------------
+;;; 증상(2026-09-06 신고): Finder/파일명에서 복사한 한글을 zsh에 붙여넣기만
+;;; 해도 프롬프트가 깨지고 맨 왼쪽 '❯' 가 사라지며 줄 끝에 쓰레기 두 글자가
+;;; 붙는다.  영문은 멀쩡하다.
+;;;
+;;; 원인: macOS 파일명은 NFD다.  zsh는 버퍼 표시폭을 코드포인트별 wcwidth
+;;; 합으로 계산하므로 분해된 한글을 초성2+중성1(+종성1)로 세어
+;;; "X-ray 2차 리포트_degsign_fn (1).pdf"를 39칸으로 본다(NFC면 35칸).
+;;; 반면 libghostty-vt는 L+V+T를 한 grapheme으로 묶어 2칸만 전진시킨다.
+;;; zsh가 붙여넣기 하이라이트(반전영상)를 다시 그릴 때 실제 커서 37열에서
+;;; CUB 39(ESC[39D)를 내보내는데, CUB는 왼쪽 여백에서 잘리므로 커서가 0열에
+;;; 서고 재그리기가 프롬프트 '❯ '(0~1열)를 덮어쓴다.  재그리기는 35칸만
+;;; 그리고 erase-to-EOL이 없어 첫 그리기의 35~36열('d','f')이 그대로 남는다
+;;; — 남는 글자 수는 정확히 프롬프트 마지막 줄의 폭과 같다.
+;;;
+;;; 실측(pty 재현, /bin/zsh -i + 실제 ~/.zshrc, 142칸):
+;;;   NFC 붙여넣기 → '❯ X-ray 2차 리포트_degsign_fn (1).pdf'   (정상, ESC[35D)
+;;;   NFD 붙여넣기 → 'X-ray 2ᄎ ᄅᄑᄐ_degsign_fn (1).pdfdf'      (재현, ESC[39D)
+;;; zsh 폭: NFC chars=31 width=35 / NFD chars=35 width=39.
+;;; bracketed-paste-magic(oh-my-zsh)을 꺼도 동일하게 재현된다 — 재그리기는
+;;; zsh 자신의 paste 하이라이트 경로라 그 위젯과 무관하다.
+;;;
+;;; 해법: pty로 보내기 전에 붙여넣기 페이로드를 NFC로 정규화한다.  터미널
+;;; 그리드가 어차피 같은 grapheme으로 묶으므로 보이는 결과는 동일하고,
+;;; APFS/HFS+는 정규화에 둔감해 파일명 조회도 그대로 된다(실측: 같은 파일이
+;;; NFC 이름과 NFD 이름 양쪽으로 열린다).  업스트림 이슈는 아니다 — 어느
+;;; 터미널이든 zsh와 grapheme 클러스터링이 다르면 같은 증상이 난다.
+;;;
+;;; 주의: 내부 심볼 의존 — ghostel--paste-text(모든 붙여넣기 진입점
+;;; ghostel-paste / -yank / -yank-pop / -xterm-paste / 마우스 붙여넣기가
+;;; 여기로 모인다).  소실 시 lwarn으로 알림.
+
+(defcustom my/ghostel-normalize-paste-nfc t
+  "非nil이면 ghostel 붙여넣기 페이로드를 pty로 보내기 전에 NFC로 정규화한다.
+NFD로 보낸 그대로가 꼭 필요하면(정규화에 민감한 원격 파일시스템 등) nil로."
+  :type 'boolean
+  :group 'ghostel)
+
+(defun my/ghostel--paste-nfc-args (args)
+  "`ghostel--paste-text' 의 TEXT 인자를 NFC로 정규화한다 (:filter-args)."
+  (if (and my/ghostel-normalize-paste-nfc (stringp (car args)))
+      (cons (or (ignore-errors (ucs-normalize-NFC-string (car args))) (car args))
+            (cdr args))
+    args))
+
+(with-eval-after-load 'ghostel
+  (require 'ucs-normalize)
+  (if (fboundp 'ghostel--paste-text)
+      (advice-add 'ghostel--paste-text :filter-args #'my/ghostel--paste-nfc-args)
+    (lwarn 'my/ghostel :warning
+           "ghostel--paste-text 없음(패키지 업데이트?) — 붙여넣기 NFC 정규화 미설치")))
 
 (provide 'ghostel-fixes)
 ;;; ghostel-fixes.el ends here

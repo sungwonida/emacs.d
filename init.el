@@ -2,6 +2,31 @@
 (setq custom-file (expand-file-name "custom.el" user-emacs-directory))
 (load custom-file)
 
+;;; --- native-comp on macOS 26+ --------------------------------------------
+;; The libgccjit bundled with this Emacs build derives the deployment target
+;; from the Darwin kernel version (27.x -> "18.0"), a macOS version that never
+;; existed, and Apple clang then aborts every native compilation with
+;;   clang: error: invalid version number in '-mmacosx-version-min=18.0'
+;; (so no .eln is ever produced and each library is retried and warned about
+;; in every session).  Give ONLY the native-compiler subprocesses an explicit
+;; target; 11.0 is this build's own minimum (Emacs-arm64-11).  Scoped via
+;; advice rather than a global setenv so that M-x compile / terminals started
+;; from Emacs do not inherit it.  Remove once the Emacs build is updated.
+(when (eq system-type 'darwin)
+  (defun my/native-comp-with-deployment-target (orig &rest args)
+    (let ((process-environment
+           (if (getenv "MACOSX_DEPLOYMENT_TARGET")
+               process-environment
+             (cons "MACOSX_DEPLOYMENT_TARGET=11.0" process-environment))))
+      (apply orig args)))
+  (with-eval-after-load 'comp-run        ; async (deferred/JIT) compilation
+    (advice-add 'comp--run-async-workers
+                :around #'my/native-comp-with-deployment-target))
+  (with-eval-after-load 'comp            ; synchronous `native-compile'
+    (advice-add 'comp--final
+                :around #'my/native-comp-with-deployment-target)))
+;; ---------------------------------------------------------------------------
+
 ;;; --- Local packages ---------------------------------------------------------
 (defconst local-packages-dir
   (expand-file-name "local/packages" user-emacs-directory))
@@ -83,7 +108,10 @@
   (helm-scroll-amount 8)
   (helm-ff-file-name-history-use-recentf t)
   (helm-show-completion-display-function #'helm-show-completion-default-display-function)
-  (helm-buffer-max-length 60))
+  (helm-buffer-max-length 60)
+  ;; Otherwise helm-mini does one uncached TRAMP round trip per remote file
+  ;; buffer on every keystroke (modified-on-disk check).
+  (helm-buffer-skip-remote-checking t))
 
 ;; Make the helm child frame be located in the center
 (defun my-helm-display-frame-center (buffer &optional resume)
@@ -224,6 +252,21 @@
   :demand t)
 ;; ---------------------------------------------------------------------------
 
+;; Finder 에서 복사한 한글 파일명이 dired 의 `w' 로 복사한 문자열과 일치하지
+;; 않는 문제.  Finder 는 디스크에 저장된 형태 그대로(NFD 인 파일은 NFD) 주는데
+;; Emacs 는 file-name-coding-system = utf-8-hfs 때문에 파일명을 언제나 NFC 로
+;; 디코드하고, NS 클립보드에는 정규화가 없다.  경계에서 접어 준다.
+;; 기본값은 클립보드 유입만 ON — 탭 완성 보정과 경로 진입점은 OFF 다.
+;; 진단은 C-c n ?, 원문 붙여넣기는 C-c n y, 명시적 정규화는 C-c n n.
+;; 근거·한계(원격 FS, 비결정성, IME 도달성)는 모듈 Commentary 참고:
+;; local/packages/macos/korean-nfc.el
+(use-package korean-nfc
+  :if (eq system-type 'darwin)
+  :straight nil
+  :load-path (lambda () (list local-packages-dir))
+  :demand t)
+;; ---------------------------------------------------------------------------
+
 (use-package nerd-icons
   :ensure t)
 
@@ -293,7 +336,126 @@
     (when (bound-and-true-p flycheck-mode) (flycheck-mode -1))
     (when (bound-and-true-p company-mode)  (company-mode -1))))
 (add-hook 'find-file-hook #'my/disable-heavy-modes-on-remote)
+
+;; conda.el: `conda-env-autoactivate-mode' advises `switch-to-buffer', and on
+;; every switch into a file buffer it walks from the file's directory up to /
+;; looking for environment.yml/.yaml (`conda--find-env-yaml' via f.el, which
+;; bypasses TRAMP's cache with file-truename).  Measured 2026-11-11 on
+;; /ssh:macmini_:~/develop/llm_wiki/bot.py: 25 remote round trips PER BUFFER
+;; SWITCH (and again on find-file).  A remote project's conda env cannot be
+;; activated into the local Emacs anyway, so skip remote buffers entirely.
+(defun my/conda-skip-remote (orig &rest args)
+  (unless (file-remote-p (or buffer-file-name default-directory))
+    (apply orig args)))
+(with-eval-after-load 'conda
+  (advice-add 'conda-env-activate-for-buffer :around #'my/conda-skip-remote))
+
+;; projectile: `projectile-track-known-projects-find-file-hook' also sits on
+;; `dired-before-readin-hook' with no remote guard.  In a remote directory
+;; that is not a project it probes every root marker at every ancestor:
+;; measured 475 round trips / 7 s for the first dired of ~/develop on
+;; macmini_ (35 / 0.6 s without).  Cost: remote projects are no longer
+;; auto-added to the known list from dired (M-x projectile-add-known-project).
+(defun my/projectile-skip-remote (orig &rest args)
+  (unless (file-remote-p default-directory) (apply orig args)))
+(with-eval-after-load 'projectile
+  (advice-add 'projectile-track-known-projects-find-file-hook
+              :around #'my/projectile-skip-remote))
+
+;; helm-find-files: remote hosts without inotifywait/gio (macOS) cannot be
+;; watched; helm then errors on the first listing of each remote directory
+;; and afterwards serves a cache nothing ever invalidates.  Methods listed
+;; here are neither watched nor cached by helm.
+(with-eval-after-load 'helm-files
+  (setq helm-ff-inotify-unsupported-methods
+        '("adb" "ssh" "sshx" "scp" "scpx" "rsync" "sudo")))
 ;; -------------------------------------------------------------------------
+
+;;; --- Remote LSP (M-x lsp in a TRAMP buffer) -------------------------------
+;; By default TRAMP runs a remote async process inside an extra interactive
+;; shell on a pty.  For a language server that is fatal: the multi-kB JSON
+;; "initialize" request gets mangled on the way (clangd logs "JSON parse
+;; error"), the server never answers and the workspace hangs forever in
+;; "starting" even though lsp-mode already printed "Connected to ...".
+;; (Measured 2026-11-12 against macmini with pyright and clangd.)
+;; TRAMP's "direct async process" runs `ssh host cmd' directly instead and
+;; works.  It is enabled ONLY while lsp-mode starts a server rather than via
+;; the connection-local `tramp-direct-async-process', because direct async
+;; rejects any command longer than the remote PIPE_BUF (512 bytes on macOS,
+;; ~370 already used by TRAMP's env prefix) -- too tight for M-x compile etc.
+(defvar my/tramp-force-direct-async nil
+  "Non-nil while lsp-mode is starting a (possibly remote) language server.")
+;; Forced only for single-hop paths (direct async knows just the last hop) and
+;; only for methods rewritten below, whose value is then exactly t.
+(defun my/tramp-direct-async-process-p (orig &rest args)
+  (or (apply orig args)
+      (and my/tramp-force-direct-async
+           (let ((v (tramp-dissect-file-name default-directory)))
+             (and (eq (tramp-get-method-parameter v 'tramp-direct-async) t)
+                  (or (not (tramp-multi-hop-p v))
+                      (null (cdr (tramp-compute-multi-hops v))))
+                  t)))))
+;; Additionally the ssh-family direct-async form is "ssh -t -t host cmd": a
+;; remote pty, on which the server's stderr is merged into stdout.  clangd's
+;; "I[12:00:00] ..." log lines then land inside the LSP stream ("Invalid
+;; Content-Length value: 92I"), responses get lost and requests time out
+;; after 30 s.  Method value t instead of ("-t" "-t") = no pty: clean pipes,
+;; stderr goes to the *...::stderr* buffer.  Container methods (docker,
+;; podman, ...: ("/bin/sh" "-c")) are left alone.
+(defun my/tramp-methods-without-async-pty ()
+  (mapcar (lambda (m)
+            (if (equal (cadr (assq 'tramp-direct-async (cdr m))) '("-t" "-t"))
+                (cons (car m)
+                      (mapcar (lambda (p)
+                                (if (eq (car-safe p) 'tramp-direct-async)
+                                    '(tramp-direct-async t)
+                                  p))
+                              (cdr m)))
+              m))
+          tramp-methods))
+(defvar tramp-remote-process-environment)
+(defvar tramp-histfile-override)
+;; ARGS = (session client project-root).  Nothing is bound for local starts.
+(defun my/lsp-start-with-direct-async (orig &rest args)
+  (let ((root (nth 2 args)))
+    (if (not (and (boundp 'tramp-methods) (stringp root) (file-remote-p root)))
+        (apply orig args)
+      ;; Make sure the main TRAMP connection is already open, so that the
+      ;; trimmed environment below can never be used to set up that shell.
+      (ignore-errors (file-exists-p root))
+      (let ((my/tramp-force-direct-async t)
+            (tramp-methods (my/tramp-methods-without-async-pty))
+            ;; "cd ROOT && ( env ... PATH=... cmd )" must fit in the remote
+            ;; PIPE_BUF (512 bytes on macOS).  A server on plain pipes needs
+            ;; none of TRAMP's interactive-shell env or HISTFILE; dropping
+            ;; them frees ~130 bytes for deeper project roots.
+            (tramp-remote-process-environment nil)
+            (tramp-histfile-override nil))
+        (apply orig args)))))
+(with-eval-after-load 'tramp
+  (advice-add 'tramp-direct-async-process-p
+              :around #'my/tramp-direct-async-process-p))
+(with-eval-after-load 'lsp-mode
+  (advice-add 'lsp--start-connection
+              :around #'my/lsp-start-with-direct-async))
+;; ---------------------------------------------------------------------------
+
+;; lsp-headerline breadcrumb must stay OFF in remote buffers.  On every idle
+;; tick (`lsp--on-idle', lsp-idle-delay 0.2 s) it rebuilds the path from the
+;; file's directory up to the project root with `lsp-f-same?' / `lsp-f-parent',
+;; i.e. several TRAMP round trips per directory level per LSP buffer.  With a
+;; file three levels deep on macmini this kept Emacs spinning at 120 % CPU and
+;; unresponsive (2026-11-12; had to be interrupted with SIGUSR2).
+(defun my/lsp-no-breadcrumb-on-remote ()
+  (when (and (file-remote-p default-directory)
+             (bound-and-true-p lsp-headerline-breadcrumb-mode))
+    (lsp-headerline-breadcrumb-mode -1)))
+(add-hook 'lsp-configure-hook #'my/lsp-no-breadcrumb-on-remote 90) ; after lsp's own entry
+(with-eval-after-load 'lsp-headerline
+  (advice-add 'lsp-headerline-check-breadcrumb :around
+              (lambda (orig &rest args)
+                (unless (file-remote-p default-directory) (apply orig args)))
+              '((name . my/no-remote-breadcrumb))))
 
 ;;; --- lsp core -------------------------------------------------------------
 (use-package lsp-mode
@@ -519,6 +681,30 @@
 (bind-key* "C-<up>" 'spawn-window-up)
 
 ;; dired-mode
+
+;; 한글 파일명 정렬 정상화.  BSD ls 는 이름을 strcoll 로 비교하는데 이 환경은
+;; LC_COLLATE=C.UTF-8 이라 바이트 순서로 정렬된다.  그런데 macOS 디스크에는
+;; NFD 이름(U+1100.. = E1 84 ..)과 NFC 이름(U+AC00.. = EA B0 ..)이 섞여 있어서
+;; 같은 한글인데도 서로 다른 구간으로 흩어진다.  화면의 이름은 전부 NFC 로
+;; 보이므로 원인을 짐작할 방법이 없다.  실측:
+;;
+;;   C.UTF-8      가나다 / 힣말 / 보고서 / 사과     ← 현재 상태, 깨짐
+;;   en_US.UTF-8  가나다 / 사과 / 힣말 / 보고서     ← 이것도 깨짐
+;;   ko_KR.UTF-8  가나다 / 보고서 / 사과 / 힣말     ← 정상
+;;   ls-lisp      가나다 / 보고서 / 사과 / 힣말     ← 정상
+;;
+;; ls-lisp 는 Emacs 가 이미 NFC 로 디코드한 문자열을 직접 정렬하므로 로케일과
+;; 무관하게 옳다.  아래 mydired-sort advice 와도 충돌하지 않는다 —
+;; sort-regexp-fields 가 안정 정렬이라 "디렉터리 먼저" 그룹핑은 그대로 유지되고
+;; 그룹 안의 이름 순서만 고쳐진다(실측).  -h/-t/-S 스위치와 `#' 토글도 동작한다.
+;; 대가: 확장속성 `@' 표시가 사라지고 날짜 형식이 "09-17 15:35" 로 바뀐다.
+;; 원격(TRAMP)은 자체 insert-directory 핸들러를 쓰므로 영향 없다.
+(when (eq system-type 'darwin)
+  (require 'ls-lisp)
+  (setq ls-lisp-use-insert-directory-program nil
+        ls-lisp-dirs-first t
+        ls-lisp-use-string-collate t))
+
 (defun mydired-sort ()
   "Sort dired listings with directories first."
   (save-excursion
@@ -747,6 +933,27 @@ body { max-width: 900px; margin: auto; padding: 2em; }
         (format "\\(%s\\)\\|\\(%s\\)"
                 vc-ignore-dir-regexp
                 tramp-file-name-regexp)))
+
+;; OpenSSH >= 9.5 quantises "keystrokes" on a tty session to a 20 ms tick
+;; (ObscureKeystrokeTiming).  TRAMP's commands look like keystrokes to ssh, so
+;; every back-to-back round trip waits for the next tick: measured 2026-11-11
+;; against macmini_ (LAN, 4 ms RTT) ~22 ms per round trip with it, ~4 ms
+;; without.  Worse, the tick is a timer, so when macOS throttles this process
+;; tree's timers (Emacs started by launchd WITHOUT ProcessType=Interactive —
+;; see ~/Library/LaunchAgents/emacs_server.plist) the 20 ms becomes ~280 ms.
+;; Nobody is typing on a TRAMP connection, so there is nothing to obscure.
+;; Same string TRAMP computes itself on macOS, plus the one option; only used
+;; while `tramp-use-connection-share' is t.  Guarded because an ssh that does
+;; not know the option (< 9.5, e.g. older WSL distros) would refuse to start.
+(with-eval-after-load 'tramp-sh
+  (when (and (eq tramp-use-connection-share t)
+             (eq system-type 'darwin)
+             (eq 0 (ignore-errors
+                     (call-process "ssh" nil nil nil "-G" "-o"
+                                   "ObscureKeystrokeTiming=no" "localhost"))))
+    (setq tramp-ssh-controlmaster-options
+          (concat "-o ControlMaster=auto -o ControlPath=tramp.%%C "
+                  "-o ControlPersist=no -o ObscureKeystrokeTiming=no"))))
 
 ;; --- Recover from stale SSH masters after sleep/wake or Wi-Fi reconnect ---
 ;; When macOS sleeps (or Wi-Fi/VPN flaps), a ControlMaster's TCP dies but the
@@ -1202,8 +1409,16 @@ PROCESSOR-FN is a function that takes a file path as argument (defaults to `gpte
 ;; 프롬프트 이음새가 변형되는 원인이 된다.
 ;; U+F8FF(Apple 로고)는 Nerd Font/D2Coding에 없어(폴백 실패 → American
 ;; Typewriter 같은 임의 폰트로 표시됨) Apple 로고를 가진 고정폭 Monaco로 고정.
+;; 한글 조합형 자모(U+1100~11FF)는 AppleGothic으로 고정 — macOS 파일명은
+;; NFD(자모 분해형)라 `ls' 출력 등에 자모가 그대로 나오는데, D2Coding에는 조합형
+;; 자모가 하나도 없어(0/256) Arial Unicode MS(12px에서 16px 높이)로 폴백되고
+;; ghostel이 0.82배 이하로 줄여 "작고 들쭉날쭉한 한글"이 된다(2026-11-16 진단,
+;; docs/ghostel-nfd-hangul/README.md). AppleGothic은 자모를 한 글리프로 합성하고
+;; 셀에 거의 맞아 균일 0.875배·14px 줄이 된다. 완성형 한글(U+AC00~)은 건드리지
+;; 않는다 — 범위를 `hangul' 스크립트로 넓히면 D2Coding 한글까지 바뀐다.
 (defun my/setup-nerd-font-fallback (&optional frame)
   (when (display-graphic-p frame)
+    (set-fontset-font t '(#x1100 . #x11ff) "AppleGothic" frame)                 ; 한글 조합형 자모(NFD)
     (set-fontset-font t '(#xe000 . #xe09f) "MesloLGS Nerd Font Mono" frame)     ; BMP PUA 앞부분
     (set-fontset-font t '(#xe0a0 . #xe0b3) "D2Coding" frame)                    ; powerline 기본 세트
     (set-fontset-font t '(#xe0b4 . #xf8fe) "MesloLGS Nerd Font Mono" frame)     ; BMP PUA 나머지
