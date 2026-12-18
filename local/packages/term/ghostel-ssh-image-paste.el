@@ -70,14 +70,34 @@
                (pop args)))))
     dest))
 
+(defvar ghostel--pid)
+
+(defun my/ghostel--pty-name ()
+  "이 버퍼 pty의 tty 이름(예: \"ttys003\"), 모르면 nil.
+`ghostel-use-native-pty'(0.68.0 기본 t)에서는 pty를 모듈이 쥐고
+`ghostel--process' 는 이벤트 파이프라 `process-tty-name' 이 nil이다(실측) —
+그러면 ssh 판정이 항상 실패해 C-v가 조용히 raw ^V 로만 나갔다.  그 경우엔
+자식 프로세스(`ghostel--pid')의 제어 터미널을 OS에 물어본다."
+  (or (when-let* ((proc ghostel--process)
+                  ((process-live-p proc))
+                  (tty (ignore-errors (process-tty-name proc))))
+        (file-name-nondirectory tty))
+      (when-let* ((pid (bound-and-true-p ghostel--pid))
+                  ((integerp pid))
+                  ;; 원격 default-directory면 그 호스트에 물어보게 된다.
+                  (tty (let ((default-directory temporary-file-directory))
+                         (alist-get 'ttname (process-attributes pid))))
+                  ((stringp tty))
+                  ((not (string-empty-p tty))))
+        (file-name-nondirectory tty))))
+
 (defun my/ghostel--ssh-destination ()
   "이 버퍼 tty의 포그라운드 `ssh' 목적지, 없으면 nil."
   (when-let* ((proc ghostel--process)
               ((process-live-p proc))
-              (tty (process-tty-name proc))
+              (tty (my/ghostel--pty-name))
               (out (with-temp-buffer
-                     (when (eq 0 (call-process "ps" nil t nil "-t"
-                                               (file-name-nondirectory tty)
+                     (when (eq 0 (call-process "ps" nil t nil "-t" tty
                                                "-o" "pid=,tpgid=,command="))
                        (buffer-string)))))
     (cl-loop

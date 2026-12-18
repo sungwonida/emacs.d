@@ -33,7 +33,8 @@
 ;; - 내부 심볼 의존: vterm--delayed-redraw, vterm--get-cursor-point,
 ;;   vterm--window-adjust-process-window-size, ghostel--redraw-now(0.34에서
 ;;   ghostel--delayed-redraw에서 리네임 — fboundp로 양쪽 대응),
-;;   ghostel-cursor-point, ghostel--buffer-editable-p,
+;;   ghostel-cursor-point, ghostel--terminal-input-mode-p(0.39.0 전에는
+;;   ghostel--buffer-editable-p — `my/ns-preedit--ghostel-input-p' 가 양쪽 대응),
 ;;   ns-working-overlay/ns-insert-working-text(ns-win.el).  패키지/Emacs
 ;;   업그레이드 후 한글 조합이 이상하면 이 심볼들 존재부터 확인할 것.
 ;;   (advice는 ignore-errors 래핑이라 깨져도 에러 없이 원래 증상으로 복귀.)
@@ -92,14 +93,28 @@ EDITABLE-P-FN: 키 입력이 pty로 전달되는 상태인지 알려주는 함�
 
   ;; --- ghostel: 모든 redraw는 단일 진입점 하나를 거친다 ---
   ;; (v0.34.0에서 ghostel--delayed-redraw → ghostel--redraw-now로 리네임.
-  ;;  시그니처(buffer)와 단일 진입점 역할은 동일 — 리사이즈 경로
-  ;;  ghostel--window-adjust-process-window-size도 이 함수를 부름)
+  ;;  단일 진입점 역할은 동일 — 리사이즈 경로
+  ;;  ghostel--window-adjust-process-window-size도 이 함수를 부름.
+  ;;  0.39.0부터 시그니처가 (buffer &optional force) — :after advice는 apply로
+  ;;  불리므로 &rest 로 흡수하지 않으면 강제 redraw마다
+  ;;  wrong-number-of-arguments 가 난다.)
+  (defun my/ns-preedit--ghostel-input-p ()
+    "ghostel에서 키 입력이 pty로 전달되는 모드(semi-char/char)면 非nil.
+0.39.0(9e8460a)에서 `ghostel--buffer-editable-p' →
+`ghostel--terminal-input-mode-p' 로 이름이 바뀌었다(본문 동일).  옛 이름만
+부르면 void-function 이 `ignore-errors' 에 먹혀 re-anchor와 폭 보존 cover가
+에러 없이 통째로 꺼진다(0.68.0에서 실측: preedit 오버레이가 0열로 끌려감)."
+    (cond ((fboundp 'ghostel--terminal-input-mode-p)
+           (ghostel--terminal-input-mode-p))
+          ((fboundp 'ghostel--buffer-editable-p)
+           (ghostel--buffer-editable-p))))
+
   (with-eval-after-load 'ghostel
-    (defun my/ns-preedit--ghostel-reanchor (buffer)
+    (defun my/ns-preedit--ghostel-reanchor (buffer &rest _)
       (my/ns-preedit--reanchor
        buffer #'ghostel-cursor-point
        ;; semi-char/char에서만. copy/emacs/line 모드는 커서≠조합 위치라 제외.
-       #'ghostel--buffer-editable-p))
+       #'my/ns-preedit--ghostel-input-p))
     (advice-add (if (fboundp 'ghostel--redraw-now)
                     'ghostel--redraw-now
                   'ghostel--delayed-redraw)
@@ -147,8 +162,7 @@ EDITABLE-P-FN: 키 입력이 pty로 전달되는 상태인지 알려주는 함�
     (or (and (derived-mode-p 'vterm-mode)
              (not (bound-and-true-p vterm-copy-mode)))
         (and (derived-mode-p 'ghostel-mode)
-             (fboundp 'ghostel--buffer-editable-p)
-             (ghostel--buffer-editable-p))))
+             (my/ns-preedit--ghostel-input-p))))
 
   (defun my/ns-preedit--cover (ov)
     "ns-working-overlay OV를 폭 보존형으로 (재)설정한다.
